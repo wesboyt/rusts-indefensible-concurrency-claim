@@ -15,6 +15,40 @@ ownership and borrowing guarantee memory safety without GC. The first edition
 is no longer distributed and the FAQ URL now returns 404. Current wording is in
 [sources/current/](sources/current/).
 
+## Main result: the 2017 claims are false
+
+[RustSafety/Claims2017.lean](RustSafety/Claims2017.lean) states the 2017
+claims as Lean propositions and proves them false:
+
+```lean
+theorem claims2017_false :
+    (∀ n M, 2 ≤ n → 0 < M → ¬ ClaimB n M) ∧ ¬ ClaimC
+```
+
+- **Claim B**: concurrency "without having a garbage collector", using
+  "compile-time safety checks that produce no runtime overhead". Read as:
+  lock-free shared memory can be reclaimed by ownership, meaning free
+  decisions that never consult other threads at runtime, safely and without
+  leaking. False for every `n ≥ 2` threads and every stack size (Theorem 2).
+- **Claim C**: memory safety guaranteed by compile-time "ownership and
+  borrowing" checks. Read as: a compile-time check can accept every
+  memory-safe program. False, because memory safety is undecidable
+  (Theorem 0).
+
+**The refutation is structural.** Both results hold for *any* implementation
+of the approach, including a perfect, bug-free compiler. They follow from what
+compile-time ownership checking can and cannot know. Theorem 0 says any such
+checker must reject some safe programs. Theorem 2 says safe lock-free
+reclamation is among them: it needs a runtime mechanism that consults other
+threads, which is the job of a garbage collector. What the Rust ecosystem
+actually adopted, epoch reclamation, is exactly that kind of mechanism, and it
+leaks without bound when a thread stalls (`claimB_real_solution`).
+
+The file states each reading in its docstrings, including where a reading goes
+beyond the literal words (Claim C). A 2017 standard-library bug
+(rust-lang/rust#41622, `DataRace2017.lean`) is recorded as a supplement only.
+It is not part of the argument.
+
 ## The argument
 
 Rust's type checker is a formal proof system and is necessarily incomplete:
@@ -48,7 +82,7 @@ kind used in the FLP impossibility result for distributed consensus.
 
 | # | Statement | Status |
 |---|---|---|
-| 0 | **Memory safety is undecidable (Gödel/Turing family).** In a small language with `alloc`, `free`, `use` and arbitrary partial recursive computation, no computable procedure decides whether a program is free of use-after-free. The proof reduces from the halting problem. So every computable, sound checker rejects some safe program. | Proved: `unsafe_iff_halts`, `safety_undecidable`, `sound_checker_incomplete` in [RustSafety/Undecidable.lean](RustSafety/Undecidable.lean) (uses Mathlib's computability library) |
+| 0 | **Memory safety is undecidable (Gödel/Turing family).** Over *all* programs of a Turing-complete language (instructions `alloc`, `free`, `use` and arbitrary partial recursive computation, with programs encoded through Mathlib's `Primcodable`), `Safe` is not a computable predicate. The proof reduces from the halting problem. So every computable checker that accepts only safe programs rejects some safe program. | Proved: `safety_undecidable : ¬ComputablePred Safe`, `sound_checker_incomplete` in [RustSafety/Undecidable.lean](RustSafety/Undecidable.lean) |
 | 1 | **No static free point.** For any policy in which the popping thread frees the node it unlinked after a number of its own steps that it fixes itself, a Treiber stack admits a use-after-free. | Proved: `static_free_uaf` in [RustSafety/Treiber.lean](RustSafety/Treiber.lean) |
 | 1a | The policy really does reclaim memory when the thread runs alone, so the bug isn't caused by a policy that never frees. | Proved: `static_free_reclaims` |
 | 2 | **Every safe, live policy is a runtime collector.** For any number of threads `n ≥ 2`, any non-empty stack and any two distinct threads, a policy that never looks at other threads' state and that frees node 0 when the remover runs alone admits a use-after-free. Threads loop forever and keep their own retired lists, so batching, delays and quarantines are covered. | Proved: `oblivious_unsafe` in [RustSafety/Reclaim.lean](RustSafety/Reclaim.lean) |
