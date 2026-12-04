@@ -22,9 +22,17 @@ claims as Lean propositions and proves them false:
 
 ```lean
 theorem claims2017_false :
-    (∀ n M, 2 ≤ n → 0 < M → ¬ ClaimB n M) ∧ ¬ ClaimC
+    ¬ ClaimB' ∧ (∀ n M, 2 ≤ n → 0 < M → ¬ ClaimB n M) ∧ ¬ ClaimC
 ```
 
+- **Claim B′ (primary)**: the same claim, read over *every* concurrent
+  protocol, with any shared-memory layout, any metadata and any thread allowed
+  to free. Read as: readers access shared memory without writing anything
+  (zero runtime overhead), other threads reclaim memory without waiting for
+  them (no collector holding it back), and nothing is ever used after being
+  freed. False (Theorem 2′). This reading fixes no code and no notion of
+  "policy", so the objection that Theorem 2's definition of "oblivious"
+  depends on how state is split doesn't apply.
 - **Claim B**: concurrency "without having a garbage collector", using
   "compile-time safety checks that produce no runtime overhead". Read as:
   lock-free shared memory can be reclaimed by ownership, meaning free
@@ -86,6 +94,8 @@ kind used in the FLP impossibility result for distributed consensus.
 | 1 | **No static free point.** For any policy in which the popping thread frees the node it unlinked after a number of its own steps that it fixes itself, a Treiber stack admits a use-after-free. | Proved: `static_free_uaf` in [RustSafety/Treiber.lean](RustSafety/Treiber.lean) |
 | 1a | The policy really does reclaim memory when the thread runs alone, so the bug isn't caused by a policy that never frees. | Proved: `static_free_reclaims` |
 | 2 | **Every safe, live policy is a runtime collector.** For any number of threads `n ≥ 2`, any non-empty stack and any two distinct threads, a policy that never looks at other threads' state and that frees node 0 when the remover runs alone admits a use-after-free. Threads loop forever and keep their own retired lists, so batching, delays and quarantines are covered. | Proved: `oblivious_unsafe` in [RustSafety/Reclaim.lean](RustSafety/Reclaim.lean) |
+| 2′ | **Readers must write, for every protocol.** Any shared memory, any metadata, any thread may free. If a reader reaches a dereference of node `t` through steps that change no shared state, and the other threads can free `t` without it, some schedule dereferences freed memory. So in every safe protocol, either reclamation waits for readers or readers write to shared memory first. | Proved: `silent_window_unsafe`, `safe_blocks_on_silent_reader`, `readers_must_write` in [RustSafety/Protocol.lean](RustSafety/Protocol.lean) |
+| 2a | **Why `std` has no atomic `Arc`.** A naive atomically replaceable `Arc` (read the pointer, then bump the count inside the allocation) has a silent window, so it has a use-after-free, derived from Theorem 2′. `arc-swap` fixes it by having readers write a debt entry first: the write Theorem 2′ says is unavoidable. | Proved: `naive_atomic_arc_uaf` in [RustSafety/ArcSwap.lean](RustSafety/ArcSwap.lean) |
 | 2i | Instances: freeing at once (Theorem 1's static free point, `eager_unsafe`) and freeing in batches of 2 (`batch_unsafe`). | Proved |
 | 2s | Safe runtime collectors exist. A policy that frees a node only when no thread is about to dereference it is safe for every `n`, every stack size and every schedule. The "scan other threads" policy is such a policy and does reclaim, so it cannot be oblivious. | Proved: `respects_safe`, `scan_safe`, `scan_reclaims`, `scan_not_oblivious` |
 | 2n | The liveness hypothesis is necessary. Never freeing is oblivious and safe, but it leaks every node. | Proved: `never_oblivious`, `never_safe`, `never_free_leaks` |
@@ -154,15 +164,10 @@ No proof contains `sorry`. All proofs use only Lean's standard axioms
 
 ## Open items from review
 
-* Rebuild Theorem 2 with shared metadata cells, readers that run any protocol,
-  and freeing by any thread. Then prove that readers must communicate with
-  whoever frees, as in "Laws of Order" (Attiya et al., POPL 2011).
 * Model a bounded, tagged array-pool stack written in safe Rust, and restate
   liveness as returning memory to the allocator.
 * Add a `Mutex` control, where a fixed free point is safe.
 * Add `push`, node reuse and ABA.
-* Model the load-then-increment race in an atomic `Arc` (why std has no atomic
-  `Arc`, and why arc-swap needs its debt list).
 * Michael–Scott queue; Harris's list under hazard pointers.
 * A weak-memory (store-buffering) counterexample for hazard pointers without a
   fence.

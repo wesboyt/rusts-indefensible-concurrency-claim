@@ -2,6 +2,8 @@ import RustSafety.Undecidable
 import RustSafety.Reclaim
 import RustSafety.DataRace2017
 import RustSafety.EpochPop
+import RustSafety.Protocol
+import RustSafety.ArcSwap
 
 /-!
 # Rust's 2017 claims, stated as propositions and refuted
@@ -30,6 +32,7 @@ version of Rust:
 
 | Claim | Reading | Refuted by |
 |---|---|---|
+| B′ (primary). "without having a garbage collector", "compile-time safety checks that produce no runtime overhead" | for *any* protocol: readers access shared memory without writing anything (zero runtime overhead), while other threads reclaim memory without waiting for them (no collector holding it back), and nothing is ever used after being freed | `claimB'_false`, from Theorem 2′: **no** protocol does this |
 | B. "without having a garbage collector", "compile-time safety checks that produce no runtime overhead" | lock-free shared memory can be reclaimed by ownership: free decisions that never consult other threads at runtime | `claimB_false`, from Theorem 2: **no** such policy exists |
 | C. memory safety via "ownership and borrowing" compile-time checks | a compile-time check can accept every memory-safe program | `claimC_false`, from Theorem 0: **no** computable checker does |
 
@@ -101,6 +104,42 @@ theorem claimB_real_solution (N : Nat) :
       N ≤ (EpochPop.run (N + 1) (EpochPop.stalled (N + 1)) (EpochPop.ops N)).garbage.length :=
   ⟨fun M sched => EpochPop.ep_safe M sched, (EpochPop.ep_stall_leak N).2.1⟩
 
+/-! ## Claim B′: the protocol-general reading -/
+
+/-- **Reading B′ (primary).** Some concurrent protocol, with any shared memory
+layout, any metadata and any thread allowed to free, achieves all three of:
+
+* *zero runtime overhead for readers*: a reader reaches a node and
+  dereferences it while writing nothing to shared memory, the way a
+  compile-time borrow costs nothing at runtime;
+* *no collector holding memory back*: the other threads can reclaim that node
+  without waiting for the reader;
+* *memory safety*: no schedule ever dereferences freed memory.
+
+Reading B fixed the reader's code and let only the remover free, which left
+room for objections about how state is split. B′ fixes nothing: it ranges
+over every protocol. -/
+def ClaimB' : Prop :=
+  ∃ (n : Nat) (L : Type) (P : Protocol.Protocol n L) (s₀ : Protocol.State n L)
+    (j : Fin n) (k t : Nat) (next : L) (τ : List (Fin n)),
+    Protocol.SafeFrom P s₀ ∧
+    (∀ m, m < k → Protocol.Silent P (Protocol.run P s₀ (List.replicate m j)) j) ∧
+    P.act j ((Protocol.run P s₀ (List.replicate k j)).loc j) = .deref t next ∧
+    (∀ x ∈ τ, x ≠ j) ∧ (Protocol.run P s₀ τ).freed t = true
+
+/-- **Claim B′ is false.** No protocol has zero-overhead readers, reclamation
+that doesn't wait for them, and memory safety (Theorem 2′). -/
+theorem claimB'_false : ¬ ClaimB' := by
+  rintro ⟨n, L, P, s₀, j, k, t, next, τ, hsafe, hsil, hderef, hτ, hfree⟩
+  have := Protocol.silent_window_unsafe P s₀ j k t next hsil hderef τ hτ hfree
+  rw [hsafe] at this
+  contradiction
+
+/-- The standard example: the naive atomic `Arc` has exactly this shape, and
+it is unsafe. -/
+theorem claimB'_example : (Protocol.run ArcSwap.naive ArcSwap.init
+    ([0] ++ [1, 1, 1, 1] ++ [0])).uaf = true := ArcSwap.naive_atomic_arc_uaf
+
 /-! ## Claim C: memory safety through compile-time checks -/
 
 /-- **Reading C (interpretive).** Rust's compile-time checks keep "safety"
@@ -125,12 +164,14 @@ theorem claimC_false : ¬ ClaimC := by
 
 /-! ## Summary -/
 
-/-- **The 2017 claims are structurally false.** For every number of threads
-`n ≥ 2` and every non-empty stack, lock-free memory can't be reclaimed safely
-by ownership alone (Claim B). No compile-time checker accepts every
-memory-safe program (Claim C). Neither result depends on any bug. -/
-theorem claims2017_false : (∀ n M, 2 ≤ n → 0 < M → ¬ ClaimB n M) ∧ ¬ ClaimC :=
-  ⟨claimB_false, claimC_false⟩
+/-- **The 2017 claims are structurally false.** No concurrent protocol gives
+zero-overhead readers, reclamation that doesn't wait for them, and memory
+safety (Claim B′). Lock-free memory can't be reclaimed safely by ownership
+alone (Claim B). No compile-time checker accepts every memory-safe program
+(Claim C). None of these depends on any bug. -/
+theorem claims2017_false :
+    ¬ ClaimB' ∧ (∀ n M, 2 ≤ n → 0 < M → ¬ ClaimB n M) ∧ ¬ ClaimC :=
+  ⟨claimB'_false, claimB_false, claimC_false⟩
 
 /-! ## Supplementary: a 2017 implementation bug (not part of the argument)
 
