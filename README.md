@@ -26,13 +26,29 @@ pointers, reference counts), which is a garbage collection mechanism in all but
 name. Turon's 2015 post introducing crossbeam's epochs calls part of it "GC"
 ([sources/2017/turon-2015-lock-freedom-without-gc.txt](sources/2017/turon-2015-lock-freedom-without-gc.txt)).
 
-Gödel explains why an incomplete checker is expected. The proofs here are
-concrete constructions over an adversarial scheduler, not an appeal to Gödel.
+**The link to Gödel is proved, not assumed (Theorem 0).** Use-after-free
+freedom is undecidable: the program "allocate `x`; run `c`; free `x`; use `x`"
+is unsafe exactly when `c` halts. This puts memory safety in the same family of
+diagonal undecidability results as Gödel's first incompleteness theorem, which
+itself follows from the undecidability of halting. The consequence: every
+computable, sound checker, the borrow checker included, rejects some
+memory-safe programs.
+
+Theorem 0 says *some* safe programs must be rejected. Theorems 1 to 3 say
+*which*: safe lock-free reclamation, because the safe moment to free depends
+on other threads' runtime state.
+
+One distinction matters here. Theorem 0 is an undecidability result in the
+Gödel/Turing family. Theorems 1 to 3 are not: for a fixed number of threads
+and nodes their models are finite-state, and some of the proofs simply
+evaluate concrete runs. Theorem 2 is an indistinguishability argument, the
+kind used in the FLP impossibility result for distributed consensus.
 
 ## Results
 
 | # | Statement | Status |
 |---|---|---|
+| 0 | **Memory safety is undecidable (Gödel/Turing family).** In a small language with `alloc`, `free`, `use` and arbitrary partial recursive computation, no computable procedure decides whether a program is free of use-after-free. The proof reduces from the halting problem. So every computable, sound checker rejects some safe program. | Proved: `unsafe_iff_halts`, `safety_undecidable`, `sound_checker_incomplete` in [RustSafety/Undecidable.lean](RustSafety/Undecidable.lean) (uses Mathlib's computability library) |
 | 1 | **No static free point.** For any policy in which the popping thread frees the node it unlinked after a number of its own steps that it fixes itself, a Treiber stack admits a use-after-free. | Proved: `static_free_uaf` in [RustSafety/Treiber.lean](RustSafety/Treiber.lean) |
 | 1a | The policy really does reclaim memory when the thread runs alone, so the bug isn't caused by a policy that never frees. | Proved: `static_free_reclaims` |
 | 2 | **Every safe, live policy is a runtime collector.** For any number of threads `n ≥ 2`, any non-empty stack and any two distinct threads, a policy that never looks at other threads' state and that frees node 0 when the remover runs alone admits a use-after-free. Threads loop forever and keep their own retired lists, so batching, delays and quarantines are covered. | Proved: `oblivious_unsafe` in [RustSafety/Reclaim.lean](RustSafety/Reclaim.lean) |
@@ -122,8 +138,10 @@ No proof contains `sorry`. All proofs use only Lean's standard axioms
 ## Build
 
 Requires [elan](https://github.com/leanprover/elan). The toolchain is pinned
-in `lean-toolchain`.
+in `lean-toolchain`. Theorem 0 depends on Mathlib (`v4.36.0`). Fetch its
+prebuilt files once, then build:
 
 ```
+lake exe cache get
 lake build
 ```
