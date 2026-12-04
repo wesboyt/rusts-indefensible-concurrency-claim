@@ -1,0 +1,34 @@
+Aaron Turon, "Lock-freedom without garbage collection", 27 August 2015.
+https://aturon.github.io/blog/2015/08/27/epoch/
+Archived copy: https://web.archive.org/web/2017/https://aturon.github.io/blog/2015/08/27/epoch/
+
+This file is a citation, not a copy. The post is not under an open licence,
+so it is not reproduced here. Read it at the URLs above.
+
+Short excerpts cited in this project (quoted for commentary):
+
+1. On the goal (relevant to Theorem 3: under a stall, garbage is not predictable):
+   "Has overhead competitive with (and more predictable than) GC."
+
+2. On its own mechanism being garbage collection (used in README.md):
+   "Only doing “GC” involves changing the global epoch or reading the epochs
+   of other threads."
+
+Paraphrase of the algorithm as the post describes it (modelled in Epoch.lean
+and EpochPop.lean; the summary below is ours, not quoted):
+
+- There is a global epoch counter (values 0, 1, 2), a garbage list for each
+  epoch, and for each thread an "active" flag and a local epoch.
+- Before operating on a shared structure, a thread sets its active flag and
+  copies the global epoch. It clears the flag when the operation finishes.
+- A node unlinked from the structure goes on the garbage list of the current
+  global epoch.
+- To collect, a thread checks whether every active thread is in the current
+  epoch. If so, it may advance the global epoch, and the garbage from two
+  epochs earlier can then be freed.
+- The post's Rust API ties these rules to a `Guard` value returned by
+  `epoch::pin()`. A thread holding a guard counts as active, and data read
+  from the structure stays allocated until the guard is dropped.
+
+The post does not discuss what happens when an active thread stalls. In this
+project that is Theorem 3 (Epoch.lean) and `ep_stall_leak` (EpochPop.lean).

@@ -1,0 +1,6 @@
+name = "RustSafety"
+version = "0.1.0"
+defaultTargets = ["RustSafety"]
+
+[[lean_lib]]
+name = "RustSafety"

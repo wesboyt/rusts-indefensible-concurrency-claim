@@ -1,0 +1,90 @@
+===== b1intro.html
+Introduction
+1. Getting Started
+2. Tutorial: Guessing Game
+3. Syntax and Semantics
+3.1. Variable Bindings
+3.2. Functions
+3.3. Primitive Types
+3.4. Comments
+3.5. if
+3.6. Loops
+3.7. Vectors
+3.8. Ownership
+3.9. References and Borrowing
+3.10. Lifetimes
+3.11. Mutability
+3.12. Structs
+3.13. Enums
+3.14. Match
+3.15. Patterns
+3.16. Method Syntax
+3.17. Strings
+3.18. Generics
+3.19. Traits
+3.20. Drop
+3.21. if let
+3.22. Trait Objects
+3.23. Closures
+3.24. Universal Function Call Syntax
+3.25. Crates and Modules
+3.26. const and static
+3.27. Attributes
+3.28. type aliases
+3.29. Casting between types
+3.30. Associated Types
+3.31. Unsized Types
+3.32. Operators and Overloading
+3.33. Deref coercions
+3.34. Macros
+3.35. Raw Pointers
+3.36. unsafe
+4. Effective Rust
+4.1. The Stack and the Heap
+4.2. Testing
+4.3. Conditional Compilation
+4.4. Documentation
+4.5. Iterators
+4.6. Concurrency
+4.7. Error Handling
+4.8. Choosing your Guarantees
+4.9. FFI
+4.10. Borrow and AsRef
+4.11. Release Channels
+4.12. Using Rust without the standard library
+4.13. Procedural Macros (and custom derive)
+5. Glossary
+6. Syntax Index
+7. Bibliography
+ The Rust Programming Language
+ The Rust Programming Language
+Welcome! This book will teach you about the Rust Programming Language.
+Rust is a systems programming language focused on three goals: safety, speed,
+and concurrency. It maintains these goals without having a garbage collector,
+making it a useful language for a number of use cases other languages aren’t
+good at: embedding in other languages, programs with specific space and time
+requirements, and writing low-level code, like device drivers and operating
+systems. It improves on current languages targeting this space by having a
+number of compile-time safety checks that produce no runtime overhead, while
+eliminating all data races. Rust also aims to achieve ‘zero-cost abstractions’
+even though some of these abstractions feel like those of a high-level language.
+Even then, Rust still allows precise control like a low-level language would.
+“The Rust Programming Language” is split into chapters. This introduction
+is the first. After this:
+Getting started - Set up your computer for Rust development.
+Tutorial: Guessing Game - Learn some Rust with a small project.
+Syntax and Semantics - Each bit of Rust, broken down into small chunks.
+Effective Rust - Higher-level concepts for writing excellent Rust code.
+Glossary - A reference of terms used in the book.
+Bibliography - Background on Rust's influences, papers about Rust.
+Contributing
+The source files from which this book is generated can be found on
+GitHub.
+Second edition of this book
+There are two editions of "The Rust Programming Language", this being the
+first edition.
+The second edition is a complete re-write. It is still under
+construction, though it is far enough along to learn most of Rust. We suggest
+reading the second edition and then checking out the first edition later to pick
+up some of the more esoteric parts of the language.
+
