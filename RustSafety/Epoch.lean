@@ -187,6 +187,80 @@ theorem stall_no_reclaim {n} {k : Fin n} {L : Nat} (s : State n)
       ih (step s a) hI' (fun b hb => hk b (List.mem_cons_of_mem _ hb))
     exact ⟨hI'', Nat.le_trans hle hle', fun x hx hL => hmem' x (hmem x hx hL) hL⟩
 
+/-! ### Connecting Theorem 3a to reachable states
+
+`stall_no_reclaim` assumes `Inv k L s`. The lemmas below show that `Inv` holds
+automatically in every state reachable from a state with nobody pinned,
+whenever thread `k` is pinned. So Theorem 3a applies to any real stall. -/
+
+/-- Every pinned thread's local epoch is the global epoch or one behind it. -/
+def Good {n : Nat} (s : State n) : Prop :=
+  ∀ k, s.active k = true → s.localE k ≤ s.epoch ∧ s.epoch ≤ s.localE k + 1
+
+theorem step_good {n} {s : State n} (hG : Good s) (a : Fin n × Act) : Good (step s a) := by
+  obtain ⟨i, act⟩ := a
+  intro k hk
+  cases act with
+  | pin =>
+    simp only [step] at hk ⊢
+    by_cases h : s.active i = true
+    · rw [ite_eq_left h] at hk ⊢; exact hG k hk
+    · rw [ite_eq_right h] at hk ⊢
+      dsimp only at hk ⊢
+      by_cases hki : k = i
+      · subst hki; simp only [upd_same]; omega
+      · simp only [upd_other _ _ hki] at hk ⊢; exact hG k hk
+  | retire =>
+    simp only [step] at hk ⊢
+    by_cases h : s.active i = true
+    · rw [ite_eq_left h] at hk ⊢; exact hG k hk
+    · rw [ite_eq_right h] at hk ⊢; exact hG k hk
+  | unpin =>
+    simp only [step] at hk ⊢
+    by_cases h : s.active i = true
+    · rw [ite_eq_left h] at hk ⊢
+      dsimp only at hk ⊢
+      by_cases hki : k = i
+      · subst hki; simp at hk
+      · simp only [upd_other _ _ hki] at hk ⊢; exact hG k hk
+    · rw [ite_eq_right h] at hk ⊢; exact hG k hk
+  | collect =>
+    simp only [step] at hk ⊢
+    by_cases h : ∀ j, s.active j = true → s.localE j = s.epoch
+    · rw [ite_eq_left h] at hk ⊢
+      dsimp only at hk ⊢
+      have := h k hk; omega
+    · rw [ite_eq_right h] at hk ⊢; exact hG k hk
+
+theorem run_good {n} {s : State n} (hG : Good s) (sched : List (Fin n × Act)) :
+    Good (run s sched) := by
+  induction sched generalizing s with
+  | nil => exact hG
+  | cons a as ih => exact ih (step_good hG a)
+
+/-- In every reachable state, a pinned thread `k` satisfies the hypothesis of
+Theorem 3a with `L` = its local epoch. -/
+theorem reachable_inv {n} {s₀ : State n} (h₀ : ∀ k, s₀.active k = false)
+    (sched : List (Fin n × Act)) (k : Fin n) (hk : (run s₀ sched).active k = true) :
+    Inv k ((run s₀ sched).localE k) (run s₀ sched) := by
+  have hG : Good s₀ := fun k hk => by rw [h₀ k] at hk; cases hk
+  obtain ⟨lo, hi⟩ := run_good hG sched k hk
+  exact ⟨hk, rfl, lo, hi⟩
+
+/-- **Theorem 3a for real stalls.** Starting with nobody pinned, run any
+schedule. If thread `k` is then pinned at local epoch `L` and never runs
+again, then whatever the other threads do, the epoch stays at most `L + 1`
+and no node retired at epoch `L` or later is ever freed. -/
+theorem reachable_stall_no_reclaim {n} {s₀ : State n} (h₀ : ∀ k, s₀.active k = false)
+    (pre post : List (Fin n × Act)) (k : Fin n) (hk : (run s₀ pre).active k = true)
+    (hpost : ∀ a ∈ post, a.1 ≠ k) :
+    let s := run s₀ pre
+    (run s post).epoch ≤ s.localE k + 1 ∧
+      (∀ x ∈ s.garbage, s.localE k ≤ x.2 → x ∈ (run s post).garbage) := by
+  intro s
+  obtain ⟨h1, -, h3⟩ := stall_no_reclaim s post (reachable_inv h₀ pre k hk) hpost
+  exact ⟨h1, h3⟩
+
 /-! ### Per-action facts about the operating thread -/
 
 theorem pin_active {n} (s : State n) (i : Fin n) : (step s (i, .pin)).active i = true := by

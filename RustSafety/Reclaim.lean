@@ -2,48 +2,65 @@
 # Theorem 2: every safe, live reclamation policy is a runtime collector
 
 Theorem 1 ruled out *fixed* free points. This file rules out every policy
-whose decision to free ignores other threads, and shows the remaining safe
-policies are runtime collectors under the definition below.
-
-## Definition (runtime collector)
-
-A reclamation policy decides, at each step after a thread has unlinked node
-`t`, whether that thread frees `t` now. The decision may read the whole
-machine state.
-
-* The policy is **oblivious** if its decision for thread `i` is the same in any
-  two states that agree on the shared stack (`top`, which nodes are freed),
-  the error flag, and thread `i`'s own state. In other words, it never depends
-  on what *other* threads are doing.
-* A policy that is not oblivious is a **runtime collector**: deciding to free
-  requires inspecting other threads' state at runtime. Epoch pins and hazard
-  slots are exactly such state. Scanning thread states for references is the
-  root scan of a tracing collector.
-
-In this model a thread's `pc` stands for all of that thread's state, including
-anything it publishes for others to read (an epoch pin, a hazard slot). A
-policy that reads such published data is reading other threads' state.
-
-## Results
-
-* `respects_safe`: any policy that frees `t` only when no thread is about to
-  dereference `t` never produces a use-after-free, under every schedule, for
-  any number of threads and any stack size.
-* `scan_safe` and `scan_reclaims`: the "scan other threads" policy is safe and
-  frees memory when run alone. So safe, live policies exist.
-* `oblivious_unsafe` (**Theorem 2**): every oblivious policy that frees memory
-  when the remover runs alone admits a use-after-free.
-* `scan_not_oblivious`: as a consequence, the scan policy must be a runtime
-  collector.
-* `never_free_leaks`: the never-free policy is oblivious and safe but frees
-  nothing. The liveness hypothesis in Theorem 2 can't be dropped.
+whose decision to free ignores other threads, for any number of threads
+`n ≥ 2` and any stack size. The remaining safe policies are runtime collectors
+under the definition below.
 
 ## Model
 
 The stack is the chain `node 0 → node 1 → … → node (M-1) → null`. `c` is the
-index of the top node (`c ≥ M` means empty). Next pointers never change, so
+index of the top node (`c ≥ M` means empty). Next pointers never change, so a
 `pop` is: read `top = c`, dereference `c` to read its next pointer, then
 `CAS(top, c, c+1)`. Node ids are never reused, so there is no ABA.
+
+Threads **loop forever**:
+
+1. `start`: read `top`;
+2. `readNext t`: dereference `t`;
+3. `cas t`: try to unlink `t`. On success, `t` goes on the thread's own
+   retired list;
+4. `reclaim`: the policy chooses which of the thread's retired nodes to free
+   now;
+5. back to `start`.
+
+On an empty stack, a thread goes straight to `reclaim`, so a policy that frees
+in batches can always flush its list. This covers immediate freeing, delayed
+freeing, batching ("free once I have `R` retired nodes"), quarantines, epochs,
+hazard pointers and scanning.
+
+## Definition (runtime collector)
+
+A policy decides, for thread `i` and a node `x` on `i`'s retired list, whether
+to free `x` now. It may read the whole machine state.
+
+* It is **oblivious** if its decision for thread `i` is the same in any two
+  states that agree on the shared stack (`top`, which nodes are freed), the
+  error flag and thread `i`'s own state (its `pc`, retired list and pop
+  count). In other words, it never depends on what *other* threads are doing.
+* A policy that is not oblivious is a **runtime collector**: deciding to free
+  requires inspecting other threads' state at runtime.
+
+A thread's `pc` stands for all of its state, including anything it publishes
+for others to read (an epoch pin, a hazard slot). The file `HazardPop.lean`
+models a hazard slot explicitly.
+
+## Results
+
+* `respects_safe`: a policy that frees `x` only when no thread is about to
+  dereference `x` never causes a use-after-free (every `n`, every `M`, every
+  schedule).
+* `oblivious_unsafe` (**Theorem 2**): for every `n`, every `M ≥ 1` and any two
+  distinct threads `i` and `j`, an oblivious policy under which `i`, running
+  alone, eventually frees node 0 admits a use-after-free.
+* Instances covered by Theorem 2: `eager_unsafe` (free at once, Theorem 1's
+  static free point) and `batch_unsafe` (free in batches of 2).
+* `scan_safe`, `scan_reclaims`, `scan_not_oblivious`: a root-scanning policy is
+  safe and live, so by Theorem 2 it must be a runtime collector.
+* `never_oblivious`, `never_safe`, `never_free_leaks`: never freeing is
+  oblivious and safe but frees nothing, so the liveness hypothesis is
+  necessary.
+* `n ≥ 2` is necessary: with a single thread nobody else can hold a reference,
+  and Theorem 2 needs `j ≠ i`.
 -/
 
 namespace RustSafety.Reclaim
@@ -54,9 +71,8 @@ inductive PC where
   | readNext (t : Nat)
   /-- About to `CAS(top, t, t.next)`. -/
   | cas (t : Nat)
-  /-- Unlinked `t`; `k` steps have passed since, without freeing it. -/
-  | retired (t : Nat) (k : Nat)
-  | done
+  /-- About to let the policy free some of this thread's retired nodes. -/
+  | reclaim
   deriving DecidableEq, Repr
 
 structure State (n : Nat) where
@@ -64,40 +80,46 @@ structure State (n : Nat) where
   c     : Nat
   freed : Nat → Bool
   pc    : Fin n → PC
+  /-- Each thread's retired-but-not-freed nodes (thread-local). -/
+  ret   : Fin n → List Nat
+  /-- Number of successful pops per thread. -/
+  pops  : Fin n → Nat
   /-- Set when a thread dereferences a freed node. -/
   uaf   : Bool
 
-/-- A reclamation policy: in state `s`, thread `i` holding retired node `t`
-for `k` steps decides whether to free it now. -/
-abbrev Policy (n : Nat) := State n → Fin n → Nat → Nat → Bool
+/-- A reclamation policy: in state `s`, may thread `i` free retired node `x`
+now? -/
+abbrev Policy (n : Nat) := State n → Fin n → Nat → Bool
 
-def setPC {n : Nat} (pc : Fin n → PC) (i : Fin n) (p : PC) : Fin n → PC :=
-  fun j => if j = i then p else pc j
+def upd {α : Type} {n : Nat} (f : Fin n → α) (i : Fin n) (a : α) : Fin n → α :=
+  fun j => if j = i then a else f j
 
-def setF (f : Nat → Bool) (t : Nat) : Nat → Bool :=
-  fun j => if j = t then true else f j
+@[simp] theorem upd_same {α n} (f : Fin n → α) (i : Fin n) (a : α) : upd f i a i = a := by
+  simp [upd]
 
-@[simp] theorem setPC_same {n} (pc : Fin n → PC) (i : Fin n) (p : PC) :
-    setPC pc i p i = p := by simp [setPC]
+theorem upd_other {α n} (f : Fin n → α) {i j : Fin n} (a : α) (h : j ≠ i) :
+    upd f i a j = f j := by
+  simp [upd, h]
 
-theorem setPC_other {n} (pc : Fin n → PC) {i j : Fin n} (p : PC) (h : j ≠ i) :
-    setPC pc i p j = pc j := by simp [setPC, h]
+def freeAll (f : Nat → Bool) (l : List Nat) : Nat → Bool := fun x => f x || decide (x ∈ l)
 
 def step {n : Nat} (M : Nat) (pol : Policy n) (s : State n) (i : Fin n) : State n :=
   match s.pc i with
   | .start =>
-    if s.c < M then { s with pc := setPC s.pc i (.readNext s.c) }
-    else { s with pc := setPC s.pc i .done }
+    if s.c < M then { s with pc := upd s.pc i (.readNext s.c) }
+    else { s with pc := upd s.pc i .reclaim }
   | .readNext t =>
-    if s.freed t then { s with uaf := true, pc := setPC s.pc i .done }
-    else { s with pc := setPC s.pc i (.cas t) }
+    if s.freed t then { s with uaf := true, pc := upd s.pc i .start }
+    else { s with pc := upd s.pc i (.cas t) }
   | .cas t =>
-    if s.c = t then { s with c := t + 1, pc := setPC s.pc i (.retired t 0) }
-    else { s with pc := setPC s.pc i .start }
-  | .retired t k =>
-    if pol s i t k then { s with freed := setF s.freed t, pc := setPC s.pc i .done }
-    else { s with pc := setPC s.pc i (.retired t (k + 1)) }
-  | .done => s
+    if s.c = t then
+      { s with c := t + 1, ret := upd s.ret i (t :: s.ret i),
+               pops := upd s.pops i (s.pops i + 1), pc := upd s.pc i .reclaim }
+    else { s with pc := upd s.pc i .start }
+  | .reclaim =>
+    { s with freed := freeAll s.freed ((s.ret i).filter (pol s i)),
+             ret := upd s.ret i ((s.ret i).filter (fun x => !pol s i x)),
+             pc := upd s.pc i .start }
 
 def run {n : Nat} (M : Nat) (pol : Policy n) (s : State n) : List (Fin n) → State n
   | []      => s
@@ -109,115 +131,104 @@ theorem run_append {n} (M : Nat) (pol : Policy n) (s : State n) (l₁ l₂ : Lis
   | nil => rfl
   | cons i is ih => exact ih _
 
-/-- All threads at `start`, full stack, nothing freed. -/
+/-- All threads at `start`, full stack, nothing retired or freed. -/
 def init (n : Nat) : State n where
   c     := 0
   freed := fun _ => false
   pc    := fun _ => .start
+  ret   := fun _ => []
+  pops  := fun _ => 0
   uaf   := false
 
 /-! ## A sufficient condition for safety -/
 
-/-- The policy frees `t` only when no thread is about to dereference `t`. -/
+/-- The policy frees `x` only when no thread is about to dereference `x`. -/
 def Respects {n : Nat} (pol : Policy n) : Prop :=
-  ∀ s i t k, pol s i t k = true → ∀ j, s.pc j ≠ .readNext t
+  ∀ s i x, pol s i x = true → ∀ j, s.pc j ≠ .readNext x
 
 structure Inv {n : Nat} (s : State n) : Prop where
-  /-- Freed nodes are all behind the top. -/
-  fr : ∀ j, s.freed j = true → j < s.c
-  /-- A node about to be dereferenced is not freed. -/
-  rd : ∀ i t, s.pc i = .readNext t → s.freed t = false
-  /-- A retired node is behind the top. -/
-  rt : ∀ i t k, s.pc i = .retired t k → t < s.c
+  fr : ∀ x, s.freed x = true → x < s.c
+  rt : ∀ i x, x ∈ s.ret i → x < s.c
+  rd : ∀ j t, s.pc j = .readNext t → s.freed t = false
   ok : s.uaf = false
 
-theorem inv_setPC {n} {s : State n} (hI : Inv s) (i : Fin n) (p : PC)
-    (hrd : ∀ t, p = .readNext t → s.freed t = false)
-    (hrt : ∀ t k, p = .retired t k → t < s.c) :
-    Inv { s with pc := setPC s.pc i p } := by
-  refine ⟨hI.fr, ?_, ?_, hI.ok⟩
-  · intro j t hj
-    dsimp only at hj ⊢
-    by_cases hji : j = i
-    · subst hji; simp only [setPC_same] at hj; exact hrd t hj
-    · rw [setPC_other _ _ hji] at hj; exact hI.rd j t hj
-  · intro j t k hj
-    dsimp only at hj ⊢
-    by_cases hji : j = i
-    · subst hji; simp only [setPC_same] at hj; exact hrt t k hj
-    · rw [setPC_other _ _ hji] at hj; exact hI.rt j t k hj
+theorem inv_pc {n} {s : State n} (hI : Inv s) (i : Fin n) (p : PC)
+    (hrd : ∀ t, p = .readNext t → s.freed t = false) :
+    Inv { s with pc := upd s.pc i p } := by
+  refine ⟨hI.fr, hI.rt, ?_, hI.ok⟩
+  intro j t hj
+  dsimp only at hj ⊢
+  by_cases hji : j = i
+  · subst hji; simp only [upd_same] at hj; exact hrd t hj
+  · rw [upd_other _ _ hji] at hj; exact hI.rd j t hj
 
 theorem init_inv (n : Nat) : Inv (init n) := by
   refine ⟨?_, ?_, ?_, rfl⟩ <;> simp [init]
 
 theorem step_inv {n} {M : Nat} {pol : Policy n} (hp : Respects pol) {s : State n}
     (hI : Inv s) (i : Fin n) : Inv (step M pol s i) := by
-  rcases hpc : s.pc i with _ | t | t | ⟨t, k⟩ | _
+  rcases hpc : s.pc i with _ | t | t | _
   · -- start
     simp only [step, hpc]
     split
-    · apply inv_setPC hI
-      · intro t h; cases h
-        cases hf : s.freed s.c
-        · rfl
-        · exact absurd (hI.fr _ hf) (Nat.lt_irrefl _)
-      · intro t k h; cases h
-    · apply inv_setPC hI <;> intros <;> contradiction
+    · apply inv_pc hI
+      intro t h; cases h
+      cases hf : s.freed s.c
+      · rfl
+      · exact absurd (hI.fr _ hf) (Nat.lt_irrefl _)
+    · apply inv_pc hI; intro t h; cases h
   · -- readNext
-    simp only [step, hpc]
     have hf := hI.rd i t hpc
-    simp only [hf]
-    apply inv_setPC hI <;> intros <;> contradiction
+    simp only [step, hpc, hf]
+    apply inv_pc hI; intro t' h; cases h
   · -- cas
     simp only [step, hpc]
     split
     · rename_i hc
       subst hc
       refine ⟨?_, ?_, ?_, hI.ok⟩
-      · intro j hj; dsimp only at hj ⊢; have := hI.fr j hj; omega
+      · intro x hx; dsimp only at hx ⊢; have := hI.fr x hx; omega
+      · intro j x hx
+        dsimp only at hx ⊢
+        by_cases hji : j = i
+        · subst hji
+          simp only [upd_same, List.mem_cons] at hx
+          rcases hx with rfl | hx
+          · omega
+          · have := hI.rt j x hx; omega
+        · rw [upd_other _ _ hji] at hx; have := hI.rt j x hx; omega
       · intro j t' hj
         dsimp only at hj ⊢
         by_cases hji : j = i
         · subst hji; simp at hj
-        · rw [setPC_other _ _ hji] at hj; exact hI.rd j t' hj
-      · intro j t' k hj
-        dsimp only at hj ⊢
-        by_cases hji : j = i
-        · subst hji; simp only [setPC_same, PC.retired.injEq] at hj; omega
-        · rw [setPC_other _ _ hji] at hj; have := hI.rt j t' k hj; omega
-    · apply inv_setPC hI <;> intros <;> contradiction
-  · -- retired
+        · rw [upd_other _ _ hji] at hj; exact hI.rd j t' hj
+    · apply inv_pc hI; intro t' h; cases h
+  · -- reclaim
     simp only [step, hpc]
-    split
-    · rename_i hpol
-      have hnone := hp s i t k hpol
-      refine ⟨?_, ?_, ?_, hI.ok⟩
-      · intro j hj
-        dsimp only at hj ⊢
-        by_cases hjt : j = t
-        · subst hjt; exact hI.rt i j k hpc
-        · simp only [setF, hjt, ite_false] at hj; exact hI.fr j hj
-      · intro j t' hj
-        dsimp only at hj ⊢
-        by_cases hji : j = i
-        · subst hji; simp at hj
-        · rw [setPC_other _ _ hji] at hj
-          have ht' : t' ≠ t := by
-            intro h; subst h; exact hnone j hj
-          simp only [setF, ht', ite_false]; exact hI.rd j t' hj
-      · intro j t' k' hj
-        dsimp only at hj ⊢
-        by_cases hji : j = i
-        · subst hji; simp at hj
-        · rw [setPC_other _ _ hji] at hj; exact hI.rt j t' k' hj
-    · apply inv_setPC hI
-      · intros; contradiction
-      · intro t' k' h; cases h; exact hI.rt i t k hpc
-  · -- done
-    simp only [step, hpc]; exact hI
+    refine ⟨?_, ?_, ?_, hI.ok⟩
+    · intro x hx
+      dsimp only at hx ⊢
+      simp only [freeAll, Bool.or_eq_true, decide_eq_true_eq, List.mem_filter] at hx
+      rcases hx with hx | ⟨hx, -⟩
+      · exact hI.fr x hx
+      · exact hI.rt i x hx
+    · intro j x hx
+      dsimp only at hx ⊢
+      by_cases hji : j = i
+      · subst hji; simp only [upd_same, List.mem_filter] at hx; exact hI.rt j x hx.1
+      · rw [upd_other _ _ hji] at hx; exact hI.rt j x hx
+    · intro j t hj
+      dsimp only at hj ⊢
+      by_cases hji : j = i
+      · subst hji; simp at hj
+      · rw [upd_other _ _ hji] at hj
+        have hf := hI.rd j t hj
+        simp only [freeAll, hf, Bool.false_or, decide_eq_false_iff_not, List.mem_filter, not_and]
+        intro _ hpol
+        exact hp s i t hpol j hj
 
-/-- **Safety.** A policy that respects pending dereferences never produces a
-use-after-free, for any number of threads, any stack size, and every
+/-- **Safety.** A policy that respects pending dereferences never causes a
+use-after-free, for any number of threads, any stack size and every
 schedule. -/
 theorem respects_safe {n} (M : Nat) (pol : Policy n) (hp : Respects pol)
     (sched : List (Fin n)) : (run M pol (init n) sched).uaf = false := by
@@ -226,15 +237,112 @@ theorem respects_safe {n} (M : Nat) (pol : Policy n) (hp : Respects pol)
   | nil => intro s hs; exact hs
   | cons i is ih => intro s hs; exact ih _ (step_inv hp hs i)
 
+/-! ## Theorem 2 -/
+
+/-- The policy never looks at other threads. -/
+def Oblivious {n : Nat} (pol : Policy n) : Prop :=
+  ∀ (s s' : State n) (i : Fin n), s.c = s'.c → s.freed = s'.freed → s.uaf = s'.uaf →
+    s.pc i = s'.pc i → s.ret i = s'.ret i → s.pops i = s'.pops i →
+    ∀ x, pol s i x = pol s' i x
+
+/-- Liveness in isolation: thread `i`, running alone on a stack of `M` nodes,
+eventually frees node 0. -/
+def SoloReclaims {n : Nat} (M : Nat) (pol : Policy n) (i : Fin n) : Prop :=
+  ∃ m, (run M pol (init n) (List.replicate m i)).freed 0 = true
+
+/-- Two states that look the same to thread `i`. -/
+def Agree {n : Nat} (i : Fin n) (s s' : State n) : Prop :=
+  s.c = s'.c ∧ s.freed = s'.freed ∧ s.uaf = s'.uaf ∧
+    s.pc i = s'.pc i ∧ s.ret i = s'.ret i ∧ s.pops i = s'.pops i
+
+/-- Under an oblivious policy, thread `i` behaves the same in two states that
+look the same to it, and it never touches another thread's `pc`. -/
+theorem step_agree {n M} {pol : Policy n} (ob : Oblivious pol) {i j : Fin n} (hij : j ≠ i)
+    {s s' : State n} (h : Agree i s s') :
+    Agree i (step M pol s i) (step M pol s' i) ∧ (step M pol s' i).pc j = s'.pc j := by
+  obtain ⟨c, f, pc, ret, pops, u⟩ := s
+  obtain ⟨c', f', pc', ret', pops', u'⟩ := s'
+  obtain ⟨hc, hf, hu, hp, hr, hn⟩ := h
+  dsimp only at hc hf hu hp hr hn
+  subst hc hf hu
+  have hpol : pol ⟨c, f, pc', ret', pops', u⟩ i = pol ⟨c, f, pc, ret, pops, u⟩ i :=
+    funext fun x => (ob ⟨c, f, pc, ret, pops, u⟩ ⟨c, f, pc', ret', pops', u⟩ i rfl rfl rfl hp hr hn x).symm
+  unfold step
+  dsimp only
+  rw [← hp, ← hr, ← hn, hpol]
+  rcases hpc : pc i with _ | t | t | _
+  · by_cases h : c < M <;> simp [h, Agree, upd_other _ _ hij, hr, hn]
+  · by_cases h : f t = true <;> simp [h, Agree, upd_other _ _ hij, hr, hn]
+  · by_cases h : c = t <;> simp [h, Agree, upd_other _ _ hij, hr, hn]
+  · simp [Agree, upd_other _ _ hij, hr, hn]
+
+theorem run_agree {n M} {pol : Policy n} (ob : Oblivious pol) {i j : Fin n} (hij : j ≠ i)
+    (m : Nat) : ∀ {s s' : State n}, Agree i s s' →
+      Agree i (run M pol s (List.replicate m i)) (run M pol s' (List.replicate m i)) ∧
+        (run M pol s' (List.replicate m i)).pc j = s'.pc j := by
+  induction m with
+  | zero => intro s s' h; exact ⟨h, rfl⟩
+  | succ m ih =>
+    intro s s' h
+    obtain ⟨h1, p1⟩ := step_agree (M := M) ob hij h
+    obtain ⟨h2, p2⟩ := ih h1
+    simp only [List.replicate_succ, run]
+    exact ⟨h2, p2.trans p1⟩
+
+/-- **Theorem 2.** For any number of threads, any non-empty stack and any two
+distinct threads `i` (remover) and `j` (reader): every oblivious policy under
+which `i`, running alone, eventually frees node 0 admits a use-after-free.
+So every safe policy that reclaims at all is a runtime collector. -/
+theorem oblivious_unsafe {n : Nat} (M : Nat) (hM : 0 < M) (pol : Policy n)
+    (i j : Fin n) (hij : j ≠ i) (ob : Oblivious pol) (live : SoloReclaims M pol i) :
+    ∃ sched, (run M pol (init n) sched).uaf = true := by
+  obtain ⟨m, hm⟩ := live
+  refine ⟨j :: (List.replicate m i ++ [j]), ?_⟩
+  -- the reader reads `top = node 0` and is preempted
+  have hA : Agree i (init n) (step M pol (init n) j) := by
+    simp [Agree, step, init, hM, upd, Ne.symm hij]
+  have h1 : (step M pol (init n) j).pc j = .readNext 0 := by
+    simp [step, init, hM]
+  -- the remover runs exactly as it would alone, and frees node 0
+  obtain ⟨⟨-, hf, -⟩, hp1⟩ := run_agree (M := M) ob hij m hA
+  have e : run M pol (init n) (j :: (List.replicate m i ++ [j]))
+      = step M pol (run M pol (step M pol (init n) j) (List.replicate m i)) j := by
+    rw [run, run_append]; rfl
+  rw [e]
+  -- the reader resumes and dereferences node 0
+  generalize run M pol (step M pol (init n) j) (List.replicate m i) = s at hf hp1
+  rw [h1] at hp1
+  have hfree : s.freed 0 = true := by rw [← hf]; exact hm
+  simp [step, hp1, hfree]
+
+/-! ## Instances of Theorem 2 -/
+
+/-- Free every retired node at once: the static free point of Theorem 1. -/
+def eagerPol (n : Nat) : Policy n := fun _ _ _ => true
+
+theorem eager_unsafe : ∃ sched, (run 2 (eagerPol 2) (init 2) sched).uaf = true :=
+  oblivious_unsafe 2 (by decide) _ 0 1 (by decide) (fun _ _ _ _ _ _ _ _ _ _ => rfl)
+    ⟨4, by decide⟩
+
+/-- Free in batches: once a thread holds `R` retired nodes, free them all. -/
+def batchPol (n R : Nat) : Policy n := fun s i _ => decide (R ≤ (s.ret i).length)
+
+theorem batch_oblivious (n R : Nat) : Oblivious (batchPol n R) := by
+  intro s s' i _ _ _ _ hr _ x
+  simp [batchPol, hr]
+
+theorem batch_unsafe : ∃ sched, (run 2 (batchPol 2 2) (init 2) sched).uaf = true :=
+  oblivious_unsafe 2 (by decide) _ 0 1 (by decide) (batch_oblivious 2 2) ⟨8, by decide⟩
+
 /-! ## The scan policy: a runtime collector that is safe and live -/
 
-/-- Free `t` once no thread is about to dereference it. This is a root scan
-over every thread's state. -/
+/-- Free `x` once no thread is about to dereference it: a root scan over
+every thread's state. -/
 def scanPol (n : Nat) : Policy n :=
-  fun s _ t _ => decide (∀ j, s.pc j ≠ .readNext t)
+  fun s _ x => decide (∀ j, s.pc j ≠ .readNext x)
 
 theorem scan_respects (n : Nat) : Respects (scanPol n) := by
-  intro s i t k h j
+  intro s i x h j
   simp only [scanPol, decide_eq_true_eq] at h
   exact h j
 
@@ -242,107 +350,26 @@ theorem scan_safe {n} (M : Nat) (sched : List (Fin n)) :
     (run M (scanPol n) (init n) sched).uaf = false :=
   respects_safe M _ (scan_respects n) sched
 
-/-! ## Theorem 2 -/
+theorem scan_reclaims : SoloReclaims 2 (scanPol 2) 0 := ⟨4, by decide⟩
 
-/-- The policy never looks at other threads: for thread `i` it decides the
-same way in any two states that agree on the shared stack, the error flag and
-thread `i`'s own state. -/
-def Oblivious {n : Nat} (pol : Policy n) : Prop :=
-  ∀ (s s' : State n) (i : Fin n), s.c = s'.c → s.freed = s'.freed → s.uaf = s'.uaf →
-    s.pc i = s'.pc i → ∀ t k, pol s i t k = pol s' i t k
-
-/-- Liveness in isolation: in the two-thread, two-node stack, if thread 0
-runs alone it eventually frees the node it popped. -/
-def SoloReclaims (pol : Policy 2) : Prop :=
-  ∃ m, (run 2 pol (init 2) (List.replicate m 0)).freed 0 = true
-
-theorem scan_reclaims : SoloReclaims (scanPol 2) := ⟨4, by decide⟩
-
-/-- Two states that agree on everything except thread 1's `pc`. -/
-def Agree (s s' : State 2) : Prop :=
-  s.c = s'.c ∧ s.freed = s'.freed ∧ s.uaf = s'.uaf ∧ s.pc 0 = s'.pc 0
-
-/-- Under an oblivious policy, thread 0 behaves the same in two states that
-differ only in thread 1's `pc`, and it never touches thread 1's `pc`. -/
-theorem step_agree {pol : Policy 2} (ob : Oblivious pol) {s s' : State 2}
-    (h : Agree s s') : Agree (step 2 pol s 0) (step 2 pol s' 0) ∧
-      (step 2 pol s' 0).pc 1 = s'.pc 1 := by
-  obtain ⟨c, f, pc, u⟩ := s
-  obtain ⟨c', f', pc', u'⟩ := s'
-  obtain ⟨hc, hf, hu, hp⟩ := h
-  dsimp only at hc hf hu hp
-  subst hc hf hu
-  have hpol := ob ⟨c, f, pc, u⟩ ⟨c, f, pc', u⟩ 0 rfl rfl rfl hp
-  have h10 : (1 : Fin 2) ≠ 0 := by decide
-  unfold step
-  dsimp only
-  rw [← hp]
-  rcases hpc : pc 0 with _ | t | t | ⟨t, k⟩ | _
-  · by_cases h : c < 2 <;> simp [h, Agree, setPC_other _ _ h10]
-  · by_cases h : f t = true <;> simp [h, Agree, setPC_other _ _ h10]
-  · by_cases h : c = t <;> simp [h, Agree, setPC_other _ _ h10]
-  · dsimp only
-    rw [hpol t k]
-    by_cases h : pol ⟨c, f, pc', u⟩ 0 t k = true <;> simp [h, Agree, setPC_other _ _ h10]
-  · simp [Agree, hp]
-
-theorem run_agree {pol : Policy 2} (ob : Oblivious pol) (m : Nat) :
-    ∀ {s s' : State 2}, Agree s s' →
-      Agree (run 2 pol s (List.replicate m 0)) (run 2 pol s' (List.replicate m 0)) ∧
-        (run 2 pol s' (List.replicate m 0)).pc 1 = s'.pc 1 := by
-  induction m with
-  | zero => intro s s' h; exact ⟨h, rfl⟩
-  | succ m ih =>
-    intro s s' h
-    obtain ⟨h1, p1⟩ := step_agree ob h
-    obtain ⟨h2, p2⟩ := ih h1
-    simp only [List.replicate_succ, run]
-    exact ⟨h2, p2.trans p1⟩
-
-/-- **Theorem 2.** Every oblivious reclamation policy that frees memory when
-the remover runs alone admits a use-after-free. So every safe policy that
-reclaims at all is a runtime collector: it must inspect other threads'
-state. -/
-theorem oblivious_unsafe (pol : Policy 2) (ob : Oblivious pol) (live : SoloReclaims pol) :
-    ∃ sched, (run 2 pol (init 2) sched).uaf = true := by
-  obtain ⟨m, hm⟩ := live
-  refine ⟨1 :: (List.replicate m 0 ++ [1]), ?_⟩
-  -- thread 1 reads `top = node 0` and is preempted
-  have hA : Agree (init 2) (step 2 pol (init 2) 1) := by
-    refine ⟨rfl, rfl, rfl, ?_⟩
-    simp [step, init, setPC]
-  have h1 : (step 2 pol (init 2) 1).pc 1 = .readNext 0 := by
-    simp [step, init, setPC]
-  -- thread 0 runs exactly as it would alone, and frees node 0
-  obtain ⟨⟨-, hf, -, -⟩, hp1⟩ := run_agree ob m hA
-  have e : run 2 pol (init 2) (1 :: (List.replicate m 0 ++ [1]))
-      = step 2 pol (run 2 pol (step 2 pol (init 2) 1) (List.replicate m 0)) 1 := by
-    rw [run, run_append]; rfl
-  rw [e]
-  -- thread 1 resumes and dereferences node 0
-  generalize run 2 pol (step 2 pol (init 2) 1) (List.replicate m 0) = s at hf hp1
-  rw [h1] at hp1
-  have hfree : s.freed 0 = true := by rw [← hf]; exact hm
-  simp [step, hp1, hfree]
-
-/-- The scan policy is safe and live, so by Theorem 2 it cannot be
-oblivious: it is a runtime collector. -/
+/-- The scan policy is safe and live, so by Theorem 2 it cannot be oblivious:
+it is a runtime collector. -/
 theorem scan_not_oblivious : ¬ Oblivious (scanPol 2) := by
   intro ob
-  obtain ⟨sched, h⟩ := oblivious_unsafe _ ob scan_reclaims
+  obtain ⟨sched, h⟩ := oblivious_unsafe 2 (by decide) _ 0 1 (by decide) ob scan_reclaims
   rw [scan_safe] at h
   contradiction
 
 /-! ## The liveness hypothesis is necessary -/
 
-def neverPol (n : Nat) : Policy n := fun _ _ _ _ => false
+def neverPol (n : Nat) : Policy n := fun _ _ _ => false
 
 theorem never_oblivious (n : Nat) : Oblivious (neverPol n) := by
-  intro _ _ _ _ _ _ _ _ _; rfl
+  intro _ _ _ _ _ _ _ _ _ _; rfl
 
 theorem never_safe {n} (M : Nat) (sched : List (Fin n)) :
     (run M (neverPol n) (init n) sched).uaf = false :=
-  respects_safe M _ (by intro _ _ _ _ h; cases h) sched
+  respects_safe M _ (by intro _ _ _ h; cases h) sched
 
 theorem never_free_leaks {n} (M : Nat) (sched : List (Fin n)) :
     (run M (neverPol n) (init n) sched).freed = fun _ => false := by
@@ -353,7 +380,10 @@ theorem never_free_leaks {n} (M : Nat) (sched : List (Fin n)) :
   | cons i is ih =>
     intro s hs
     apply ih
-    rcases hpc : s.pc i with _ | t | t | ⟨t, k⟩ | _ <;> simp only [step, hpc, neverPol] <;>
-      (try split) <;> simpa using hs
+    rcases hpc : s.pc i with _ | t | t | _ <;> simp only [step, hpc]
+    · split <;> exact hs
+    · split <;> exact hs
+    · split <;> exact hs
+    · funext x; simp [freeAll, neverPol, hs]
 
 end RustSafety.Reclaim

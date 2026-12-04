@@ -35,27 +35,30 @@ concrete constructions over an adversarial scheduler, not an appeal to Gödel.
 |---|---|---|
 | 1 | **No static free point.** For any policy in which the popping thread frees the node it unlinked after a number of its own steps that it fixes itself, a Treiber stack admits a use-after-free. | Proved: `static_free_uaf` in [RustSafety/Treiber.lean](RustSafety/Treiber.lean) |
 | 1a | The policy really does reclaim memory when the thread runs alone, so the bug isn't caused by a policy that never frees. | Proved: `static_free_reclaims` |
-| 2 | **Every safe, live policy is a runtime collector.** If a policy never looks at other threads' state and frees memory when the remover runs alone, some schedule causes a use-after-free. Theorem 1 is the special case of fixed delays. | Proved: `oblivious_unsafe` in [RustSafety/Reclaim.lean](RustSafety/Reclaim.lean) |
-| 2s | Safe runtime collectors exist. A policy that frees a node only when no thread is about to dereference it is safe for any number of threads, any stack size and every schedule. The "scan other threads" policy meets that condition and does reclaim, so it cannot be oblivious. | Proved: `respects_safe`, `scan_safe`, `scan_reclaims`, `scan_not_oblivious` |
+| 2 | **Every safe, live policy is a runtime collector.** For any number of threads `n ≥ 2`, any non-empty stack and any two distinct threads, a policy that never looks at other threads' state and that frees node 0 when the remover runs alone admits a use-after-free. Threads loop forever and keep their own retired lists, so batching, delays and quarantines are covered. | Proved: `oblivious_unsafe` in [RustSafety/Reclaim.lean](RustSafety/Reclaim.lean) |
+| 2i | Instances: freeing at once (Theorem 1's static free point, `eager_unsafe`) and freeing in batches of 2 (`batch_unsafe`). | Proved |
+| 2s | Safe runtime collectors exist. A policy that frees a node only when no thread is about to dereference it is safe for every `n`, every stack size and every schedule. The "scan other threads" policy is such a policy and does reclaim, so it cannot be oblivious. | Proved: `respects_safe`, `scan_safe`, `scan_reclaims`, `scan_not_oblivious` |
 | 2n | The liveness hypothesis is necessary. Never freeing is oblivious and safe, but it leaks every node. | Proved: `never_oblivious`, `never_safe`, `never_free_leaks` |
-| 3a | **A stalled thread blocks reclamation.** If one thread is pinned at epoch `L` and never runs again, then whatever the other threads do, the epoch stays at most `L+1`, and no node retired at epoch `L` or later is ever freed. | Proved: `stall_no_reclaim` in [RustSafety/Epoch.lean](RustSafety/Epoch.lean) |
-| 3b | **Lock-free, yet unbounded garbage.** With thread 0 stalled, thread 1 completes any number `N` of operations, and at least `N` nodes stay unfreed. | Proved: `epoch_stall_unbounded` |
-| 3s | Sanity check: without a stall, the same scheme does free memory. | Proved: `no_stall_reclaims` |
-| 3c | **Control: hazard pointers stay bounded.** Right after any collect, at most `n` retired nodes remain (`n` = number of threads), under every schedule, stalls included. A collect never frees a node a hazard slot names. | Proved: `collect_bound`, `collect_keeps_protected` in [RustSafety/Hazard.lean](RustSafety/Hazard.lean) |
-| 3c′ | The 3b scenario under hazard pointers: thread 0 stalls while protecting a node, thread 1 completes `N` operations, and at most 2 nodes are left unfreed for every `N`. | Proved: `hazard_stall_bounded` |
+| 3a | **A stalled thread blocks reclamation.** In every reachable state where thread `k` is pinned at local epoch `L`, if `k` never runs again, then whatever the other threads do, the epoch stays at most `L+1` and no node retired at epoch `L` or later is ever freed. | Proved: `stall_no_reclaim`, `reachable_stall_no_reclaim` in [RustSafety/Epoch.lean](RustSafety/Epoch.lean) |
+| 3p | **Epochs in the real `pop`: safe, yet leaking.** With real dereferences, epoch reclamation never causes a use-after-free (every `n`, stack size and schedule). If a reader stalls holding node 0, another thread really pops `N` nodes and all `N` stay unfreed. When the stalled reader resumes, its dereference is safe, which is exactly why nothing could be freed. | Proved: `ep_safe`, `ep_stall_leak`, `ep_stall_then_resume_safe` in [RustSafety/EpochPop.lean](RustSafety/EpochPop.lean) |
+| 3h | **Hazard pointers in the real `pop`: safe and bounded.** With protect, validate and dereference as separate steps: no use-after-free (every `n`, stack size and schedule), and after any collect at most `n` retired nodes remain unfreed, however many threads have stalled. | Proved: `hp_safe`, `hp_bound`, `hp_reclaims` in [RustSafety/HazardPop.lean](RustSafety/HazardPop.lean) |
+| 3v | **Validation is essential.** Without the re-check of `top` after publishing the hazard, a concrete schedule causes a use-after-free. With it, the same schedule is safe. | Proved: `no_validation_uaf`, `validation_saves` |
+| — | Abstract versions of 3 and 3h (no dereferences), kept for reference. | `Epoch.lean` (`epoch_stall_unbounded`), `Hazard.lean` (`collect_bound`, `hazard_stall_bounded`) |
 
-With thread 0 stalled for 1,000 operations, epochs leave 1,000 nodes unfreed.
-Hazard pointers leave 1: the node the stalled thread is protecting. Both
-schemes work only by inspecting every other thread's state at runtime.
+With a reader stalled for 1,000 pops, epochs leave 1,000 nodes unfreed.
+Hazard pointers leave at most one per thread. Both schemes are safe only
+because they inspect every other thread's state at runtime.
 
 ### Definition used by Theorem 2
 
-A reclamation policy decides, after a thread has unlinked a node, whether that
-thread frees it now. The decision may read the whole machine state.
+A reclamation policy decides, for a thread and a node on that thread's
+retired list, whether to free the node now. The decision may read the whole
+machine state.
 
 - The policy is **oblivious** if, for thread `i`, it decides the same way in
   any two states that agree on the shared stack, the error flag and thread
-  `i`'s own state. In other words, it never depends on other threads.
+  `i`'s own state (its `pc`, retired list and pop count). In other words, it
+  never depends on other threads.
 - Any policy that isn't oblivious is a **runtime collector**: deciding to free
   requires inspecting other threads' state at runtime.
 
@@ -64,27 +67,57 @@ states for references is the root scan of a tracing collector. In the model, a
 thread's `pc` stands for all of its state, including anything it publishes for
 other threads to read.
 
-No proof contains `sorry`. Theorems 1, 2 and 3 use only `propext` and
-`Quot.sound`. Theorem 3c also uses `Classical.choice`, through a core-library
-list lemma. All three are Lean's standard axioms.
+No proof contains `sorry`. All proofs use only Lean's standard axioms
+(`propext`, `Quot.sound`, `Classical.choice`).
 
 ## Scope and limits
 
-* Theorem 1 models the textbook Treiber `pop` with two threads and a two-node
-  stack. One counterexample is enough for Theorem 1.
-* Theorem 3 models epoch reclamation as Turon's 2015 post describes it, with
-  an unbounded epoch counter instead of one modulo 3, which is equivalent up
-  to relabelling. Current crossbeam-epoch differs in detail; the 2015 post is
-  the claim under test.
-* Theorem 2 depends on its definition of "runtime collector", stated above.
-  Someone who reserves "garbage collection" for tracing collectors built into
-  a language runtime can reject the label. The mathematics doesn't change: no
-  safe, live policy decides without inspecting other threads' state.
-* Theorem 2's counterexample uses two threads and a two-node stack, which is
-  enough to refute a universal claim. Its safety half (`respects_safe`) holds
-  for any number of threads and any stack size.
-* This is a result about one class of algorithms, lock-free reclamation. It is
-  not an impossibility result for all of Rust.
+* **Sequential consistency.** Every model assumes sequentially consistent
+  memory. The impossibility results (1, 2, 3a, 3p's leak, 3v) survive weaker
+  memory models, because those only add executions. The safety results (2s,
+  3p's safety, 3h) rely on it: real hazard pointers and epochs need SeqCst
+  fences.
+* **No `push`, no node reuse.** So there is no ABA. Adding these can only add
+  schedules, so the counterexamples stand. The safety results would need a
+  stronger side condition that also protects nodes awaiting a CAS.
+* **`n ≥ 2`.** With a single thread, no other thread can hold a reference, so
+  Theorem 2 requires two distinct threads.
+* **Theorem 2's definition.** The result depends on the definition of "runtime
+  collector" above. A critic who reserves "garbage collection" for tracing
+  collectors built into a language runtime can reject the label. The
+  mathematics doesn't change: no safe, live policy decides without inspecting
+  other threads' state.
+* **Epoch model.** It follows Turon's 2015 post, with an unbounded epoch
+  counter instead of one modulo 3, which is equivalent up to relabelling.
+  Current crossbeam-epoch differs in detail; the 2015 post is the claim under
+  test.
+* **Hazard bound.** The bound of `n` comes from collecting after every pop with
+  one global retired list. Real hazard pointers scan every R retirements with
+  per-thread lists, so their bound is larger, but still independent of how
+  long a thread stalls.
+* **Abstract models.** In `Epoch.lean` and `Hazard.lean`, "completes N
+  operations" holds by construction. The `pop` models (`EpochPop.lean`,
+  `HazardPop.lean`) count only successful CASes.
+* **Scope.** This is a result about one class of algorithms, lock-free
+  reclamation. It is not an impossibility result for all of Rust: a
+  `Mutex`-protected stack with a fixed free point is safe.
+
+## Open items from review
+
+* Rebuild Theorem 2 with shared metadata cells, readers that run any protocol,
+  and freeing by any thread. Then prove that readers must communicate with
+  whoever frees, as in "Laws of Order" (Attiya et al., POPL 2011).
+* Model a bounded, tagged array-pool stack written in safe Rust, and restate
+  liveness as returning memory to the allocator.
+* Add a `Mutex` control, where a fixed free point is safe.
+* Add `push`, node reuse and ABA.
+* Model the load-then-increment race in an atomic `Arc` (why std has no atomic
+  `Arc`, and why arc-swap needs its debt list).
+* Michael–Scott queue; Harris's list under hazard pointers.
+* A weak-memory (store-buffering) counterexample for hazard pointers without a
+  fence.
+* Leaks are safe in Rust (RFC 1066), so the "without GC" claim has to be read
+  as including memory actually being reclaimed.
 
 ## Build
 
